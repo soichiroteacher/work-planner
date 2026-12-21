@@ -2039,8 +2039,7 @@ function renderSettings(){
   $('btnExport').disabled = isSample || isCombined;
   $('setFolder').textContent = dirHandle ? dirHandle.name + '　' : '(まだ選んでいません)　';
   $('btnFolder2').disabled = editing;
-  $('setBackups').textContent = isSample ? '見本では残しません' : '数えています…';
-  if(!isSample) countBackups().then(n=>{ $('setBackups').textContent = n===null ? '(データのフォルダを選ぶと残ります)' : n + '件(「バックアップ」フォルダ)'; });
+  if(isSample) $('setBackups').textContent = '見本では残しません'; else showBackupCount();
 }
 $('setScopeType').addEventListener('change', e=>{ if(!editing) return; state.meta.scopeType = e.target.value; markDirty(); });
 $('setScopeName').addEventListener('change', e=>{ if(!editing) return; state.meta.scopeName = e.target.value.trim(); markDirty(); renderTop(); });
@@ -2183,15 +2182,65 @@ function isLockFresh(lock){
   const t = new Date(lock.since).getTime();
   return Number.isFinite(t) && Date.now()-t < lockStaleMs();
 }
+//////////////////////// 共有サーバーへの読み書きの窓口(2026-12-21、共通ルール「共有サーバーに負担をかけない」) ////////////////////////
+// 行事予定で「編集する」→「許可する」の後に固まり、共有サーバー全体が重くなったことを受けた決まり。
+// ブラウザが一度サーバーに出した読み書きは、アプリから取り消せない。時間切れで「待つのをやめる」だけだと、
+// 押し直し・開き直し・自動保存のたびに、終わっていない読み書きの上に次が積み重なる。
+// そこで、共有サーバーを読み書きする仕事は必ず runServerTask を通し、前の仕事が本当に終わる(返事が来る)までは、
+// 時間切れのあとでも次を始めない。自動ではやり直さない。
+const SERVER_TIMEOUT_MS  = 30*1000;    // ふつうの読み書き(開く・保存・編集の準備)を待つ長さ
+const COMBINE_TIMEOUT_MS = 120*1000;   // 「まとめて見る」(いくつものフォルダを読む)を待つ長さ
+const BACKUP_COUNT_GAP_MS = 5*60*1000; // 設定タブの「バックアップの件数」を数え直す間隔(毎回数えると、件数が増えたとき重くなるため)
+const AUTOSAVE_BUSY_RETRY_MS = 5*1000; // 自動保存のとき、ほかの読み書きが終わっていなければ、この時間のあとにもう一度
+let serverTask = null;                 // いま返事を待っている仕事 { label, since }
+function serverIsBusy(){ return !!serverTask; }
+function serverBusyMessage(){
+  const sec = serverTask ? Math.round((Date.now()-serverTask.since)/1000) : 0;
+  return '共有サーバーの返事を待っています(' + (serverTask ? serverTask.label : '') + (sec ? '・' + sec + '秒前から' : '') + ')。\n\n'
+    + 'サーバーが混み合っているようです。押し直したり、ページを開き直したりせず、数分待ってからもう一度試してください。\n(押し直すと、サーバーへの読み書きが重なって、さらに重くなります)';
+}
+const TIMEOUT_TEXT = '共有サーバーが混み合っているようです。押し直したり開き直したりせず、数分待ってから試してください。';
+function withTimeout(p, ms){
+  let t;
+  return Promise.race([p, new Promise((_,ng)=>{ t = setTimeout(()=>{ const e = new Error(TIMEOUT_TEXT); e.serverTimeout = true; ng(e); }, ms); })]).finally(()=>clearTimeout(t));
+}
+// fn を共有サーバーの仕事として1つだけ動かす。ほかの仕事が動いていれば始めずに失敗(e.serverBusy)を返す。
+// ms を過ぎたら待つのをやめて失敗(e.serverTimeout)を返すが、fn が本当に終わるまでは窓口をふさいだままにする。
+// 待っている間は、何を待っているかを上の帯に出す(何も出ないと、押し直されて読み書きが重なるため)。quiet のときは出さない
+function runServerTask(label, fn, ms, quiet){
+  if(serverIsBusy()){ const e = new Error(serverBusyMessage()); e.serverBusy = true; return Promise.reject(e); }
+  const task = { label, since:Date.now() };
+  serverTask = task;
+  const waitText = '共有サーバーの返事を待っています(' + label + ')…';
+  const shown = quiet ? null : setTimeout(()=>setStatus(waitText, 'dirty'), 800);
+  const p = Promise.resolve().then(fn);
+  p.then(()=>{}, ()=>{}).then(()=>{
+    clearTimeout(shown);
+    if(serverTask === task) serverTask = null;
+    if($('status').textContent === waitText) setStatus('');
+  });
+  return ms ? withTimeout(p, ms) : p;
+}
+// 失敗の知らせの文。混み合い・時間切れのときは決まった文、ほかは「何が起きたか」の後に、どうすればよいか(hint)を付ける
+function serverErrText(e, what, hint){
+  if(e && e.serverBusy) return e.message;
+  if(e && e.serverTimeout) return what + '\n\n' + TIMEOUT_TEXT;
+  return what + '\n' + (e && e.message || '') + (hint ? '\n\n' + hint : '');
+}
 async function readHandle(handle){
   const f = await handle.getFile();
-  return { obj: normalizeState(parseDataText(await f.text())), modified: f.lastModified };
+  const text = await f.text();
+  return { obj: normalizeState(parseDataText(text)), modified: f.lastModified, text };   // text はバックアップに使い回す(読み直さないため)
 }
 // 本体を開く(編集できる状態で表示する)
+// 読んだばかりの本体の中身。「編集する」で許可を取って開いた直後に、同じファイルをもう一度読まないために使い回す
+let lastRead = null;   // { h, at, text }
+const REUSE_READ_MS = 20*1000;
 async function openHandle(handle){
-  const { obj, modified } = await readHandle(handle);
+  const { obj, modified, text } = await readHandle(handle);
   state = obj; fileHandle = handle; scriptBody = null; viewOnly = null; isSample = false; isCombined = false; editing = false; dirty = false;
   lastKnownModified = modified;
+  lastRead = { h:handle, at:Date.now(), text };
   setStatus('');
   renderAll(); scrollGanttToToday();
 }
@@ -2207,9 +2256,21 @@ async function scanFolder(dir){
   bodies.sort((a,b)=>b.fy-a.fy);
   return { bodies, others };
 }
-// データのフォルダから、いつもの本体を開く。本体がないときは、移し替え・新規作成の案内を出す
-async function openDataFolder(){
-  const { bodies, others } = await scanFolder(dirHandle);
+// 名前が決まっている本体を、フォルダの一覧を見ずに名前で直接さがす(来年度・今年度・前年度の順)。見つからなければ null
+async function findBodyByName(dir){
+  const cur = currentFiscalYear();
+  for(const fy of [cur+1, cur, cur-1]){
+    try{ return { fy, h: await dir.getFileHandle(bodyName(fy)) }; }
+    catch(e){ if(e.name !== 'NotFoundError' && e.name !== 'TypeMismatchError') throw e; }   // ないときだけ次へ。サーバーの失敗はそのまま知らせる
+  }
+  return null;
+}
+// データのフォルダから、いつもの本体を開く(窓口を通す)。本体がないときは、移し替え・新規作成の案内を出す
+function openDataFolder(){ return runServerTask('データのフォルダを開く', openDataFolderNow, SERVER_TIMEOUT_MS); }
+async function openDataFolderNow(){
+  // ふだんは名前で直接開く(フォルダの一覧は見ない)。2年以上前の本体しかない・移し替え・空のときだけ、一覧を見る
+  const hit = await findBodyByName(dirHandle);
+  const { bodies, others } = hit ? { bodies:[hit], others:[] } : await scanFolder(dirHandle);
   noticeInfo = null;
   if(bodies.length){
     await openHandle(bodies[0].h);
@@ -2242,13 +2303,18 @@ async function chooseFolder(){
   let d;
   try{ d = await window.showDirectoryPicker({ id:'wp-data', mode:'readwrite', ...(dirHandle?{startIn:dirHandle}:{}) }); }
   catch(e){ if(e.name!=='AbortError') alert('フォルダを選べませんでした。\n'+e.message); return; }
-  // データのフォルダ = アプリのフォルダ。index.html がないフォルダは違う(見るだけの先生が開けなくなるため)
-  try{ await d.getFileHandle('index.html'); }
-  catch(e){ alert('このフォルダには、仕事管理のアプリ(index.html)がありません。\nいま開いている仕事管理のアプリ(index.html)と同じフォルダを選んでください。'); return; }
-  dirHandle = d;
-  try{ await idbSet('dataDir', d); }catch(e){}
-  try{ await openDataFolder(); }
-  catch(e){ alert('フォルダの中を読めませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか、フォルダを読み書きする権限があるか確かめてください。'); }
+  // データのフォルダ = アプリのフォルダ。index.html がないフォルダは違う(見るだけの先生が開けなくなるため)。
+  // 確かめるのも本体を開くのも、窓口の1つの仕事にまとめる(名前で直接さがすので、ふだんはフォルダの一覧を見ない)
+  let wrong = false;
+  try{
+    await runServerTask('データのフォルダを開く', async ()=>{
+      try{ await d.getFileHandle('index.html'); }catch(e){ if(e.name === 'NotFoundError'){ wrong = true; return; } throw e; }
+      dirHandle = d;
+      try{ await idbSet('dataDir', d); }catch(e){}
+      await openDataFolderNow();
+    }, SERVER_TIMEOUT_MS);
+  }catch(e){ alert(serverErrText(e, 'フォルダの中を読めませんでした。', '共有サーバーにつながっているか、フォルダを読み書きする権限があるか確かめてください。')); return; }
+  if(wrong) alert('このフォルダには、仕事管理のアプリ(index.html)がありません。\nいま開いている仕事管理のアプリ(index.html)と同じフォルダを選んでください。');
 }
 // 手で開いたファイル(バックアップ・古い年度・ほかの名前)は見るだけ。戻すときは「この内容に戻す」
 async function doOpen(){
@@ -2257,9 +2323,9 @@ async function doOpen(){
   if(!supportsFSA){ alert('このブラウザでは、データファイルを開くことができません。Chrome か Edge で開いてください。'); return; }
   try{
     const [h] = await window.showOpenFilePicker({ id:'wp-data', types:[{ description:'仕事管理のデータ', accept:{'text/plain':['.js','.json']} }], ...(dirHandle?{startIn:dirHandle}:{}) });
-    const { obj } = await readHandle(h);
+    const { obj } = await runServerTask('ファイルを開く', ()=>readHandle(h), SERVER_TIMEOUT_MS);
     showViewOnly(obj, h.name);
-  }catch(e){ if(e.name!=='AbortError') alert('開けませんでした。\n'+e.message+'\n\n仕事管理のデータファイル(.js。以前の .json も可)を選んでいるか確かめてください。'); }
+  }catch(e){ if(e.name!=='AbortError') alert(serverErrText(e, '開けませんでした。', '仕事管理のデータファイル(.js。以前の .json も可)を選んでいるか確かめてください。')); }
 }
 function showViewOnly(obj, name){
   state = obj; viewOnly = { name, obj:JSON.parse(JSON.stringify(obj)) };
@@ -2268,8 +2334,14 @@ function showViewOnly(obj, name){
   setStatus('');
 }
 // いつものファイルを開く。フォルダの許可があればフォルダから(編集できる)、なければ <script src> で(見るだけの先生)
-async function openUsual(){
-  if(dirHandle){ try{ if(await ensurePermission(dirHandle, false)){ await openDataFolder(); return true; } }catch(e){} }
+// 窓口を通す。ほかの読み書きが終わっていない・時間切れのときは失敗(e.serverBusy / e.serverTimeout)を返す
+function openUsual(){ return runServerTask('いつものファイルを開く', openUsualNow, SERVER_TIMEOUT_MS); }
+async function openUsualNow(){
+  if(dirHandle){
+    let granted = false;
+    try{ granted = await ensurePermission(dirHandle, false); }catch(e){}
+    if(granted){ await openDataFolderNow(); return true; }   // 許可があるのに読めないとき(サーバーの失敗)は、そのまま知らせる
+  }
   const r = await loadByScript();
   if(!r) return false;
   state = r.obj; scriptBody = { name:r.name, fy:r.fy }; fileHandle = null; viewOnly = null; isSample = false; isCombined = false; editing = false; dirty = false; myLogStart = null;
@@ -2280,13 +2352,19 @@ async function openUsual(){
 // いつものファイルに戻る(見本・まとめて見る・見るだけのあと)
 async function backToBody(){
   if(!(await confirmDiscard())) return;
-  if(!(await openUsual())){ state = null; fileHandle = null; scriptBody = null; viewOnly = null; isSample = false; isCombined = false; editing = false; dirty = false; renderAll(); }
+  let ok;
+  try{ ok = await openUsual(); }catch(e){ alert(serverErrText(e, 'いつものファイルを開けませんでした。', '共有サーバーにつながっているか確かめてください。')); return; }
+  if(!ok){ state = null; fileHandle = null; scriptBody = null; viewOnly = null; isSample = false; isCombined = false; editing = false; dirty = false; renderAll(); }
 }
 // 編集する先生: フォルダの許可を取る(ボタンを押したときにしか許可の画面は出せない)。フォルダをまだ選んでいなければ選んでもらう
 async function acquireFolder(){
   if(dirHandle){
-    try{ if(!(await ensurePermission(dirHandle, true))) return false; await openDataFolder(); return !!fileHandle; }
+    // 許可の画面はボタンを押した直後にしか出せないので、窓口の外で先に取る(先生が答えるまでの時間は、時間切れに数えない)
+    if(serverIsBusy()){ alert(serverBusyMessage()); return false; }
+    try{ if(!(await ensurePermission(dirHandle, true))) return false; }
     catch(e){ alert('データのフォルダを開けませんでした。\n'+e.message+'\n\nフォルダが移動したときは「ファイル ▼」→「データのフォルダを選ぶ」で選び直してください。'); return false; }
+    try{ await openDataFolder(); return !!fileHandle; }
+    catch(e){ alert(serverErrText(e, 'データのフォルダを開けませんでした。', 'フォルダが移動したときは「ファイル ▼」→「データのフォルダを選ぶ」で選び直してください。')); return false; }
   }
   alert('編集するには、はじめに一度だけ、データのフォルダを選びます。\n次の画面で、この仕事管理のアプリ(index.html)が入っているフォルダを選んでください。');
   await chooseFolder();
@@ -2300,17 +2378,17 @@ async function ensurePermission(h, ask){
 
 //////////////////////// 自動バックアップ ////////////////////////
 async function backupDir(){ return dirHandle.getDirectoryHandle(BACKUP_DIR, { create:true }); }
-// 本体の今の中身(ファイルのまま)を、バックアップ フォルダに写す。daily のときは、その日の分がすでにあれば何もしない(何人が編集しても1日1つ)
-async function takeBackup(handle, daily){
+// 本体の中身を、バックアップ フォルダに写す。窓口の仕事の中から呼ぶ。
+// raw: 読んだばかりの本体の文字(あれば読み直さない)。
+// 「1日1つ」かどうかは、ここではなく startEditing が本体の meta.lastDailyBackup で決める
+// (以前はバックアップ フォルダの中をすべて見て決めていたが、件数が増えると共有サーバーの負担になるため。2026-12-21)
+async function takeBackup(handle, raw){
   if(!dirHandle || !handle || isSample) return false;
   const m = handle.name.match(BODY_RE); if(!m) return false;
   const fy = Number(m[1]);
   const bd = await backupDir();
-  if(daily){
-    const head = APP_FILE + '_' + fy + '年度_バックアップ_' + todayYmd() + '_';
-    for await (const [name] of bd.entries()) if(name.startsWith(head)) return false;
-  }
-  const raw = await (await handle.getFile()).text();
+  if(raw == null) raw = await (await handle.getFile()).text();
+  backupCount.at = 0;   // 件数が変わるので、次に設定タブを開いたときに数え直す
   let name = backupName(fy);
   try{ await bd.getFileHandle(name); name = name.replace(/\.js$/, '_2.js'); }catch(e){}   // 同じ分にもう1つ取るとき
   let text = raw;
@@ -2319,14 +2397,26 @@ async function takeBackup(handle, daily){
   await w.write(text); await w.close();
   return true;
 }
-// 設定に出すバックアップの件数(フォルダを選んでいなければ null)
-async function countBackups(){
-  if(!dirHandle) return null;
-  try{
-    const bd = await dirHandle.getDirectoryHandle(BACKUP_DIR);
-    let n = 0; for await (const [name, h] of bd.entries()) if(h.kind==='file' && name.startsWith(APP_FILE+'_')) n++;
+// 設定に出すバックアップの件数。数えるにはフォルダの一覧を見るので、前に数えた結果を BACKUP_COUNT_GAP_MS の間は使い回す
+// (画面の描き直しのたびに数えると、件数が増えたとき共有サーバーの負担になるため)。バックアップを取ったら数え直す(at = 0)
+const backupCount = { n:null, at:0, dir:null };
+function showBackupCount(){
+  const el = $('setBackups');
+  if(!dirHandle){ el.textContent = '(データのフォルダを選ぶと残ります)'; return; }
+  const fresh = backupCount.dir === dirHandle && Date.now() - backupCount.at < BACKUP_COUNT_GAP_MS;
+  const show = () => { el.textContent = backupCount.n === null ? '(数えられませんでした。あとでもう一度、設定タブを開いてください)' : backupCount.n + '件(「バックアップ」フォルダ)'; };
+  if(fresh || serverIsBusy()){ if(backupCount.dir === dirHandle) show(); else el.textContent = '(あとで数えます)'; return; }
+  el.textContent = '数えています…';
+  const dir = dirHandle;
+  runServerTask('バックアップの件数を数える', async ()=>{
+    let n = 0;
+    try{
+      const bd = await dir.getDirectoryHandle(BACKUP_DIR);
+      for await (const [name, h] of bd.entries()) if(h.kind==='file' && name.startsWith(APP_FILE+'_')) n++;
+    }catch(e){ if(e.name !== 'NotFoundError') throw e; }   // フォルダがまだない = 0件
     return n;
-  }catch(e){ return 0; }
+  }, SERVER_TIMEOUT_MS, true).then(n=>{ backupCount.n = n; }, ()=>{ backupCount.n = null; })
+    .then(()=>{ backupCount.at = Date.now(); backupCount.dir = dir; if(el.isConnected && dirHandle === dir) show(); });
 }
 
 //////////////////////// 案内(画面の上の黄色い帯) ////////////////////////
@@ -2363,53 +2453,73 @@ $('notice').addEventListener('click', async e=>{
 // 「この内容に戻す」: 見るだけで開いた内容を、今の本体に書き込む(先に本体のバックアップを取る)
 async function restoreFromView(){
   if(!viewOnly || !fileHandle) return;
-  let cur;
-  try{ cur = (await readHandle(fileHandle)).obj; }catch(e){ alert('今のファイルを読めませんでした。\n'+e.message); return; }
+  let cur, curText;
+  try{ ({ obj:cur, text:curText } = await runServerTask('今のファイルを読む', ()=>readHandle(fileHandle), SERVER_TIMEOUT_MS)); }
+  catch(e){ alert(serverErrText(e, '今のファイルを読めませんでした。', '共有サーバーにつながっているか確かめてください。')); return; }
   if(isLockFresh(cur.editLock) && cur.editLock.session !== SESSION_ID){ alert('いま '+sensei(cur.editLock.by)+'が編集中なので、戻せません。編集が終わってから、もう一度押してください。'); return; }
   const v = viewOnly.obj;
   const diff = (v.meta.fiscalYear !== cur.meta.fiscalYear ? '\n⚠ 年度が違います(見ている内容：'+v.meta.fiscalYear+'年度、今のファイル：'+cur.meta.fiscalYear+'年度)。' : '')
     + ((v.meta.scopeName||'') !== (cur.meta.scopeName||'') ? '\n⚠ 分掌・学年の名前が違います(見ている内容：'+(v.meta.scopeName||'')+'、今のファイル：'+(cur.meta.scopeName||'')+')。' : '');
   if(!confirm('「'+viewOnly.name+'」の内容で、今のファイル「'+fileHandle.name+'」を置き換えます。'+diff+'\n\n置き換える前の今のファイルは、「バックアップ」フォルダに残します。よろしいですか？')) return;
-  try{ await takeBackup(fileHandle, false); }
-  catch(e){ if(!confirm('バックアップを残せませんでした。('+e.message+')\nバックアップなしで置き換えますか？')) return; }
+  // バックアップには、いま読んだばかりの中身を使う(読み直さない)
+  try{ await runServerTask('バックアップを残す', ()=>takeBackup(fileHandle, curText), SERVER_TIMEOUT_MS); }
+  catch(e){
+    if(e.serverBusy || e.serverTimeout){ alert(serverErrText(e, 'バックアップを残せませんでした。')); return; }
+    if(!confirm('バックアップを残せませんでした。('+e.message+')\nバックアップなしで置き換えますか？')) return;
+  }
   const o = JSON.parse(JSON.stringify(v));
   o.meta.fiscalYear = cur.meta.fiscalYear;   // 年度はファイルの名前に合わせる
   o.editLock = { active:false, since:null, by:'', session:'' };
   o.editLog = cur.editLog.concat([{ by:editorName() || '(名前なし)', start:new Date().toISOString(), end:new Date().toISOString() }]).slice(-EDIT_LOG_MAX);   // 戻したことも記録に残す
   o.meta.savedAt = new Date().toISOString(); o.meta.savedBy = editorName();
   try{
-    const w = await fileHandle.createWritable(); await w.write(toDataText(o, fileHandle.name)); await w.close();
-    await openHandle(fileHandle);
+    await runServerTask('この内容に戻す', async ()=>{
+      const w = await fileHandle.createWritable(); await w.write(toDataText(o, fileHandle.name)); await w.close();
+      await openHandle(fileHandle);
+    }, SERVER_TIMEOUT_MS);
     alert('戻しました。');
-  }catch(e){ alert('書き込めませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてください。'); }
+  }catch(e){ alert(serverErrText(e, '書き込めませんでした。', '共有サーバーにつながっているか確かめてください。')); }
 }
 // 移し替え: 表示中の内容を、決まった名前の本体としてフォルダに保存する(元のファイルはそのまま)
 async function renameToBody(){
   if(!dirHandle || !noticeInfo || noticeInfo.kind!=='rename') return;
   const name = bodyName(state.meta.fiscalYear);
-  try{ await dirHandle.getFileHandle(name); alert('「'+name+'」は、すでにあります。'); return; }catch(e){}
   if(!confirm('「'+noticeInfo.from+'」の内容を、「'+name+'」の名前で保存します。\n次からは、開くだけでこのファイルが出ます。元のファイルはそのまま残ります。よろしいですか？')) return;
+  const from = noticeInfo.from, obj = noticeInfo.obj;   // openDataFolderNow() で案内が消えるので、先に控えておく
+  let exists = false;
   try{
-    const h = await dirHandle.getFileHandle(name, { create:true });
-    const from = noticeInfo.from;   // openDataFolder() で案内が消えるので、先に控えておく
-    const w = await h.createWritable(); await w.write(toDataText(noticeInfo.obj, name)); await w.close();
-    await openDataFolder();
-    alert('保存しました。元の「'+from+'」は、いらなければエクスプローラーで消してかまいません。');
-  }catch(e){ alert('保存できませんでした。\n'+e.message+'\n\nフォルダに書き込む権限があるか確かめてください。'); }
+    await runServerTask('決まった名前で保存する', async ()=>{
+      try{ await dirHandle.getFileHandle(name); exists = true; return; }catch(e){ if(e.name !== 'NotFoundError') throw e; }
+      const h = await dirHandle.getFileHandle(name, { create:true });
+      const w = await h.createWritable(); await w.write(toDataText(obj, name)); await w.close();
+      await openDataFolderNow();
+    }, SERVER_TIMEOUT_MS);
+  }catch(e){ alert(serverErrText(e, '保存できませんでした。', 'フォルダに書き込む権限があるか確かめてください。')); return; }
+  alert(exists ? '「'+name+'」は、すでにあります。' : '保存しました。元の「'+from+'」は、いらなければエクスプローラーで消してかまいません。');
 }
-// ほかの人が保存したかもしれない内容を、書き込む前に確かめる
+// 保存する(窓口を通す)。ほかの人が保存していたら確かめてから書く。
+// 確かめる画面(confirm)は窓口の外で出す(先生が答えるまでの時間を、サーバーの時間切れに数えないため)
 async function writeFile(opts){
+  if(!fileHandle || isSample || viewOnly) return;
+  const r = await runServerTask('データの保存', ()=>writeFileNow(opts), SERVER_TIMEOUT_MS);
+  if(r && r.conflict){
+    if(!confirm('このファイルは、あなたが開いたあとに'+(r.by ? sensei(r.by)+'が' : 'ほかの場所で')+'保存しています。\nこのまま保存すると、そちらの変更は消えてしまいます。\n\n保存しますか？(「キャンセル」を押すと保存しません。その場合は、入力した内容を紙などに控えてから、ページを開き直して入力し直してください)')){
+      clearTimeout(autosaveTimer);
+      setStatus('保存を中止しました(ほかの人の変更があるため)', 'dirty');
+      return false;
+    }
+    return runServerTask('データの保存', ()=>writeFileNow({ force:true }), SERVER_TIMEOUT_MS);
+  }
+  return r;
+}
+// 実際に書く。窓口の仕事の中から呼ぶ。ほかの人が保存していて force でなければ、書かずに { conflict, by } を返す
+async function writeFileNow(opts){
   if(!fileHandle || isSample || viewOnly) return;
   const f = await fileHandle.getFile();
   if(lastKnownModified && f.lastModified !== lastKnownModified && !(opts && opts.force)){
     let other = null;
     try{ other = parseDataText(await f.text()); }catch(e){}
-    const by = other && other.meta && other.meta.savedBy;
-    if(!confirm('このファイルは、あなたが開いたあとに'+(by ? sensei(by)+'が' : 'ほかの場所で')+'保存しています。\nこのまま保存すると、そちらの変更は消えてしまいます。\n\n保存しますか？(「キャンセル」を押すと保存しません。その場合は、入力した内容を紙などに控えてから、ページを開き直して入力し直してください)')){
-      clearTimeout(autosaveTimer);
-      setStatus('保存を中止しました(ほかの人の変更があるため)', 'dirty');
-      return false;
-    }
+    return { conflict:true, by: other && other.meta && other.meta.savedBy };
   }
   state.meta.savedAt = new Date().toISOString();
   state.meta.savedBy = editorName();
@@ -2427,7 +2537,7 @@ async function doSave(){
   if(!editing || isSample) return;
   clearTimeout(autosaveTimer);
   try{ if(fileHandle) await writeFile(); else alert('保存先のファイルがありません。「ファイル ▼」→「データのフォルダを選ぶ」でフォルダを選んでください。'); }
-  catch(e){ setStatus('保存できませんでした', 'dirty'); alert('保存できませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてから、もう一度「保存」を押してください。'); }
+  catch(e){ setStatus('保存できませんでした', 'dirty'); alert(serverErrText(e, '保存できませんでした。', '共有サーバーにつながっているか確かめてから、もう一度「保存」を押してください。')); }
 }
 let autosaveTimer = null;
 function markDirty(){
@@ -2438,10 +2548,14 @@ function markDirty(){
   try{ localStorage.setItem('wp.draft', stateToText(state)); }catch(e){} // 念のためブラウザにも控えを残す
   if(!fileHandle) return;
   clearTimeout(autosaveTimer);
-  autosaveTimer = setTimeout(async ()=>{
-    try{ await writeFile(); lastLockStamp = Date.now(); }
-    catch(e){ setStatus('自動保存できませんでした。共有サーバーにつながっているか確かめて「保存」を押してください', 'dirty'); }
-  }, CONFIG.autosaveDelayMs);
+  autosaveTimer = setTimeout(runAutosave, CONFIG.autosaveDelayMs);   // 入力が落ち着いてから書く
+}
+// 自動保存。前の読み書きが終わっていなければ重ねず、少し待ってからもう一度(自動でのやり直しは、この「始める前の待ち」だけ)
+async function runAutosave(){
+  if(!editing || !dirty || !fileHandle || isSample) return;
+  if(serverIsBusy()){ clearTimeout(autosaveTimer); autosaveTimer = setTimeout(runAutosave, AUTOSAVE_BUSY_RETRY_MS); return; }
+  try{ if(await writeFile() !== false) lastLockStamp = Date.now(); }
+  catch(e){ setStatus(e && e.serverTimeout ? '自動保存の返事がありません。数分待ってから「保存」を押してください' : '自動保存できませんでした。共有サーバーにつながっているか確かめて「保存」を押してください', 'dirty'); }
 }
 async function confirmDiscard(){
   if(!dirty || !editing) return true;
@@ -2502,28 +2616,53 @@ async function startEditing(){
   const name = $('eName').value.trim();
   if(!name){ $('eErr').textContent = 'お名前を入れてください。'; return; }
   try{ localStorage.setItem('wp.editorName', name); }catch(e){}
-  // ほかの先生が保存した最新の内容から編集を始める(古い画面のまま編集して、相手の変更を消してしまわないように)
+  if(fileHandle && !isSample && serverIsBusy()){ $('eErr').textContent = serverBusyMessage(); return; }
+  $('eOk').disabled = true;   // 準備の間に押し直されて、読み書きが重ならないように
+  try{ await startEditingNow(name); }finally{ $('eOk').disabled = false; }
+}
+async function startEditingNow(name){
+  // ほかの先生が保存した最新の内容から編集を始める(古い画面のまま編集して、相手の変更を消してしまわないように)。
+  // ただし、「編集する」で許可を取って開いたばかり(REUSE_READ_MS 以内)なら、読んだ中身を使い回す(同じファイルを続けて読まない)
+  let raw = null;
   if(fileHandle && !isSample){
-    try{
-      const { obj, modified } = await readHandle(fileHandle);
-      state = obj; lastKnownModified = modified;
-    }catch(e){ $('eErr').textContent = 'データファイルを読み直せませんでした。共有サーバーにつながっているか確かめてください。('+e.message+')'; return; }
+    if(lastRead && lastRead.h === fileHandle && Date.now() - lastRead.at < REUSE_READ_MS){
+      raw = lastRead.text;
+    } else {
+      $('eErr').textContent = '共有サーバーから最新の内容を読んでいます…';
+      try{
+        const { obj, modified, text } = await runServerTask('編集の準備(最新の内容を読む)', ()=>readHandle(fileHandle), SERVER_TIMEOUT_MS);
+        state = obj; lastKnownModified = modified; raw = text;
+        lastRead = { h:fileHandle, at:Date.now(), text };
+      }catch(e){ $('eErr').textContent = serverErrText(e, 'データファイルを読み直せませんでした。', '共有サーバーにつながっているか確かめてください。'); return; }
+      $('eErr').textContent = '';
+    }
   }
+  lastRead = null;   // 使い回すのは1回だけ
   if(isLockFresh(state.editLock) && state.editLock.session !== SESSION_ID && state.editLock.by !== name){
     if(!confirm('⚠ いま '+sensei(state.editLock.by)+'が編集中です。\n\n同時に編集すると、どちらかの入力が消えてしまいます。\nふつうは、相手が「編集を終える」まで待ってください。\n\nそれでも編集を始めますか？(相手がブラウザを閉じ忘れている場合など)')){ closeOverlay('editOverlay'); renderAll(); return; }
   }
-  // その日のバックアップがまだなければ、編集を始める前の状態を1つ残す(共通ルール。何人が編集しても1日1つ)
-  let backupErr = '';
-  if(fileHandle && !isSample){ try{ await takeBackup(fileHandle, true); }catch(e){ backupErr = e.message; } }
   editing = true;
   state.editLock = newLock(name);
   beginLog(name);
   closeOverlay('editOverlay');
-  if(backupErr) alert('今日のバックアップを残せませんでした(編集はできます)。\n'+backupErr+'\n\nデータのフォルダの中に「バックアップ」フォルダを作れるか(書き込む権限があるか)確かめてください。');
   renderAll();
   if(fileHandle && !isSample){
-    try{ await writeFile({force:true}); lastLockStamp = Date.now(); }
-    catch(e){ setStatus('保存できませんでした', 'dirty'); alert('データファイルに書き込めませんでした。\n'+e.message+'\n\n共有サーバーのフォルダに書き込む権限があるか確かめてください。'); }
+    // その日のバックアップがまだなければ、編集を始める前の状態(いま読んだ中身)を1つ残す(共通ルール。何人が編集しても1日1つ)。
+    // 「その日の分があるか」は、バックアップ フォルダを見ずに、本体の meta.lastDailyBackup で決める(2026-12-21)。
+    // バックアップと「編集中」の印の保存は、窓口の1つの仕事にまとめる
+    const today = todayYmd();
+    let backupErr = '';
+    try{
+      await runServerTask('編集の準備(バックアップと編集中の印)', async ()=>{
+        if(state.meta.lastDailyBackup !== today){
+          try{ await takeBackup(fileHandle, raw); state.meta.lastDailyBackup = today; }
+          catch(e){ backupErr = e.message; }
+        }
+        await writeFileNow({ force:true });
+      }, SERVER_TIMEOUT_MS);
+      lastLockStamp = Date.now();
+    }catch(e){ setStatus('保存できませんでした', 'dirty'); alert(serverErrText(e, 'データファイルに書き込めませんでした。', '共有サーバーのフォルダに書き込む権限があるか確かめてください。')); }
+    if(backupErr) alert('今日のバックアップを残せませんでした(編集はできます)。\n'+backupErr+'\n\nデータのフォルダの中に「バックアップ」フォルダを作れるか(書き込む権限があるか)確かめてください。');
   } else if(!isSample){
     setStatus('保存先のファイルがありません', 'dirty');
   }
@@ -2533,7 +2672,7 @@ async function stopEditing(){
   state.editLock = { active:false, since:null, by:'', session:'' };
   if(fileHandle && !isSample){
     try{ const ok = await writeFile(); if(ok===false) return; }
-    catch(e){ alert('保存できませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてから、もう一度「編集を終える」を押してください。'); state.editLock = newLock(editorName()); return; }
+    catch(e){ alert(serverErrText(e, '保存できませんでした。', '共有サーバーにつながっているか確かめてから、もう一度「編集を終える」を押してください。')); state.editLock = newLock(editorName()); return; }
   } else if(!isSample && dirty){
     if(!confirm('まだ保存していません。保存せずに編集を終えると、入力した内容は消えます。\n(「キャンセル」を押してから「保存」を押してください)\n\n保存せずに終えますか？')) { state.editLock.active = true; return; }
   }
@@ -2551,15 +2690,21 @@ $('btnFolder2').addEventListener('click', chooseFolder);
 $('bnFolder').addEventListener('click', chooseFolder);
 $('btnReload').addEventListener('click', async ()=>{
   if(!(fileHandle || scriptBody) || editing) return;
-  try{ if(fileHandle) await openHandle(fileHandle); else await openUsual(); setStatus('最新の内容を読み込みました', 'saved'); }
-  catch(e){ alert('読み直せませんでした。\n'+e.message); }
+  try{
+    if(fileHandle) await runServerTask('最新の内容を読む', ()=>openHandle(fileHandle), SERVER_TIMEOUT_MS); else await openUsual();
+    setStatus('最新の内容を読み込みました', 'saved');
+  }catch(e){ alert(serverErrText(e, '読み直せませんでした。', '共有サーバーにつながっているか確かめてください。')); }
 });
-// 編集中は、入力がなくても定期的に「編集中」の印を保存し直す(ほかの先生に編集中だと伝わり続けるように)
+// 編集中は、入力がなくても定期的に「編集中」の印を保存し直す(ほかの先生に編集中だと伝わり続けるように)。
+// ほかの読み書きが終わっていなければ、その回は何もしない。うまくいかなかったら、次までの間を少しずつあける(最大15分)
+let heartbeatFails = 0;
 setInterval(async ()=>{
-  if(!editing || !fileHandle || isSample) return;
-  if(Date.now() - lastLockStamp < CONFIG.heartbeatMinutes*60*1000) return;
+  if(!editing || !fileHandle || isSample || serverIsBusy()) return;
+  const gap = Math.min(CONFIG.heartbeatMinutes * Math.pow(2, heartbeatFails), 15) * 60*1000;
+  if(Date.now() - lastLockStamp < gap) return;
   state.editLock.since = new Date().toISOString();
-  try{ if(await writeFile() !== false) lastLockStamp = Date.now(); }catch(e){ setStatus('共有サーバーに書き込めません', 'dirty'); }
+  try{ if(await writeFile() !== false){ lastLockStamp = Date.now(); heartbeatFails = 0; } }
+  catch(e){ heartbeatFails = Math.min(heartbeatFails + 1, 2); lastLockStamp = Date.now(); setStatus('共有サーバーに書き込めません。数分待ってから「保存」を押してください', 'dirty'); }
 }, 60*1000);
 // 閲覧中は、ほかの先生の「編集中」の表示が古くなったら消えるように、ときどき上の帯を描き直す
 setInterval(()=>{ if(state && !editing) renderTop(); }, 60*1000);
@@ -2580,8 +2725,10 @@ $('nOk').addEventListener('click', async ()=>{
   const type = (document.querySelector('input[name=nType]:checked')||{}).value || '分掌';
   const name = $('nName').value.trim(), y = Number($('nYear').value);
   if(!name){ $('nErr').textContent = '名前(例：教務部、1学年)を入れてください。'; return; }
-  if(dirHandle){ try{ if((await scanFolder(dirHandle)).bodies.length){ $('nErr').textContent = 'このフォルダには、すでに仕事管理のファイルがあります。別の分掌・学年は、別のフォルダを作って選んでから作ってください。'; return; } }catch(e){} }
   if(!(y>=2000 && y<=2100)){ $('nErr').textContent = '年度は西暦の数字(例：2026)で入れてください。'; return; }
+  // すでに本体があるフォルダには作らない。いま本体を開いていれば、それで分かる(フォルダの一覧は見ない)。
+  // 開いていないとき(空のフォルダ・移し替えの案内)は、開いたときに一覧を見て本体がないと分かっている
+  if(fileHandle && BODY_RE.test(fileHandle.name)){ $('nErr').textContent = 'このフォルダには、すでに仕事管理のファイルがあります。別の分掌・学年は、別のフォルダにアプリごと置いてください。'; return; }
   closeOverlay('newOverlay');
   if(!(await startNewFile(emptyState(type, name, y)))) return;
   view.tab = 'settings'; savePref();
@@ -2593,20 +2740,35 @@ $('nOk').addEventListener('click', async ()=>{
 async function startNewFile(newState, backupFrom){
   if(!dirHandle){ alert('先に「ファイル ▼」→「データのフォルダを選ぶ」で、この分掌・学年のデータを置くフォルダを選んでください。'); return false; }
   const name = bodyName(newState.meta.fiscalYear);
+  if(serverIsBusy()){ alert(serverBusyMessage()); return false; }
+  // 許可の画面は窓口の外で(先生が答えるまでの時間は、時間切れに数えない)
+  try{ if(!(await ensurePermission(dirHandle, true))) return false; }
+  catch(e){ alert('データのフォルダを開けませんでした。\n'+e.message); return false; }
+  const err = (e)=>{ alert(serverErrText(e, 'ファイルを作れませんでした。', 'フォルダに書き込む権限があるか確かめてください。')); return false; };
+  // 1. 同じ名前のファイルがないか(名前で直接たずねる)と、元の本体のバックアップ
+  let exists = false, backupErr = null;
   try{
-    if(!(await ensurePermission(dirHandle, true))) return false;
-    try{ await dirHandle.getFileHandle(name); alert('このフォルダには、すでに「'+name+'」があります。同じ年度のファイルは1つだけです。\n(別の分掌・学年のファイルは、別のフォルダに作ってください)'); return false; }catch(e){}
-    if(backupFrom){ try{ await takeBackup(backupFrom, false); }catch(e){ if(!confirm('前の年度のファイルのバックアップを残せませんでした。('+e.message+')\nこのまま作りますか？')) return false; } }
-    if(editing && fileHandle && !isSample){ await stopEditing(); if(editing) return false; }
-    const h = await dirHandle.getFileHandle(name, { create:true });
-    state = newState; fileHandle = h; scriptBody = null; viewOnly = null; isSample = false; isCombined = false; editing = true; dirty = false;
-    noticeInfo = null; lastKnownModified = 0;
-    state.editLock = newLock(editorName());
-    beginLog(editorName());
-    await writeFile({ force:true });
+    await runServerTask('新しいファイルの準備', async ()=>{
+      try{ await dirHandle.getFileHandle(name); exists = true; return; }catch(e){ if(e.name !== 'NotFoundError') throw e; }
+      if(backupFrom){ try{ await takeBackup(backupFrom); }catch(e){ backupErr = e; } }
+    }, SERVER_TIMEOUT_MS);
+  }catch(e){ return err(e); }
+  if(exists){ alert('このフォルダには、すでに「'+name+'」があります。同じ年度のファイルは1つだけです。\n(別の分掌・学年のファイルは、別のフォルダに作ってください)'); return false; }
+  if(backupErr && !confirm('前の年度のファイルのバックアップを残せませんでした。('+backupErr.message+')\nこのまま作りますか？')) return false;
+  if(editing && fileHandle && !isSample){ await stopEditing(); if(editing) return false; }
+  // 2. 作って書く
+  try{
+    await runServerTask('新しいファイルを作る', async ()=>{
+      const h = await dirHandle.getFileHandle(name, { create:true });
+      state = newState; fileHandle = h; scriptBody = null; viewOnly = null; isSample = false; isCombined = false; editing = true; dirty = false;
+      noticeInfo = null; lastKnownModified = 0;
+      state.editLock = newLock(editorName());
+      beginLog(editorName());
+      await writeFileNow({ force:true });
+    }, SERVER_TIMEOUT_MS);
     lastLockStamp = Date.now();
     return true;
-  }catch(e){ alert('ファイルを作れませんでした。\n'+e.message+'\n\nフォルダに書き込む権限があるか確かめてください。'); return false; }
+  }catch(e){ return err(e); }
 }
 
 //////////////////////// 前年度から作る ////////////////////////
@@ -2743,15 +2905,21 @@ async function doCombine(){
   try{ top = await window.showDirectoryPicker({ id:'wp-combine', mode:'read' }); }
   catch(e){ if(e.name!=='AbortError') alert('フォルダを選べませんでした。\n'+e.message); return; }
   const files = [], bad = [];
+  // 各フォルダの本体は、まず名前で直接さがす(フォルダの中の一覧は、見つからないときだけ見る)。読むのは1つずつ順に
   const readNewest = async (dir, label) => {
-    const { bodies } = await scanFolder(dir);
-    if(!bodies.length) return;
-    try{ files.push({ name:label+'\\'+bodies[0].h.name, obj:(await readHandle(bodies[0].h)).obj }); }catch(e){ bad.push(label+'\\'+bodies[0].h.name); }
+    const hit = await findBodyByName(dir);
+    const h = hit ? hit.h : ((await scanFolder(dir)).bodies[0] || {}).h;
+    if(!h) return;
+    try{ files.push({ name:label+'\\'+h.name, obj:(await readHandle(h)).obj }); }catch(e){ bad.push(label+'\\'+h.name); }
   };
   try{
-    await readNewest(top, top.name);
-    for await (const [name, h] of top.entries()) if(h.kind==='directory' && name!==BACKUP_DIR) await readNewest(h, name);
-  }catch(e){ alert('フォルダの中を読めませんでした。\n'+e.message); return; }
+    await runServerTask('まとめて見る(各フォルダを読む)', async ()=>{
+      await readNewest(top, top.name);
+      const dirs = [];
+      for await (const [name, h] of top.entries()) if(h.kind==='directory' && name!==BACKUP_DIR) dirs.push([name, h]);
+      for(const [name, h] of dirs) await readNewest(h, name);
+    }, COMBINE_TIMEOUT_MS);
+  }catch(e){ alert(serverErrText(e, 'フォルダの中を読めませんでした。', '共有サーバーにつながっているか確かめてください。')); return; }
   if(!files.length){ alert('仕事管理のファイル(仕事管理_2026年度.js のような名前)が見つかりませんでした。分掌・学年のフォルダが入っているフォルダを選んでください。'); return; }
   files.sort((a,b)=>b.obj.meta.fiscalYear-a.obj.meta.fiscalYear);   // 一番新しい年度にそろえる
   const r = combineStates(files);
@@ -2963,7 +3131,13 @@ async function boot(){
   if(d) dirHandle = d;
   // フォルダの許可が残っていればフォルダから(編集できる)、なければ <script src> で(見るだけ。フォルダを選ばなくてよい)
   let ok = false;
-  try{ ok = await openUsual(); }catch(e){}
+  try{ ok = await openUsual(); }
+  catch(e){
+    // 時間切れ・サーバーの失敗。自動ではやり直さず、何が起きたかを出す
+    $('bnLast').hidden = false;
+    $('bnLast').innerHTML = '<b style="color:var(--warn)">データを開けませんでした。</b>' + esc(e && e.serverTimeout ? TIMEOUT_TEXT : '共有サーバーにつながっているか確かめてから、数分待ってページを開き直してください。(' + (e && e.message || '') + ')');
+    return;
+  }
   if(ok){
     if(!fileHandle && !supportsFSA) setStatus('このブラウザでは見るだけです(入力は Chrome か Edge で)', 'dirty');
     return;
@@ -2983,10 +3157,14 @@ async function boot(){
   $('bnLast').hidden = false;
   $('bnLast').innerHTML = 'データのフォルダ「'+esc(d.name)+'」を開くには、ここを押してください → <button class="primary" id="bnLastBtn">いつものファイルを開く</button>';
   $('bnLastBtn').addEventListener('click', async ()=>{
+    if(serverIsBusy()){ alert(serverBusyMessage()); return; }
     try{ if(await d.requestPermission({mode:'readwrite'}) !== 'granted') return; }catch(e){ alert('開けませんでした。\n'+e.message); return; }
-    $('bnLast').hidden = true;
-    try{ await openDataFolder(); }
-    catch(e){ $('bnLast').hidden = false; $('bnLast').innerHTML = '<b style="color:var(--warn)">データのフォルダ「'+esc(d.name)+'」を開けませんでした。</b>共有サーバーにつながっているか確かめてください。フォルダが移動したときは「データのフォルダを選ぶ」で選び直してください。'; }
+    $('bnLastBtn').disabled = true;   // 押し直されて読み書きが重ならないように
+    try{ await openDataFolder(); $('bnLast').hidden = true; }
+    catch(e){
+      if(e && e.serverBusy){ alert(e.message); $('bnLastBtn').disabled = false; return; }
+      $('bnLast').hidden = false; $('bnLast').innerHTML = '<b style="color:var(--warn)">データのフォルダ「'+esc(d.name)+'」を開けませんでした。</b>' + esc(e && e.serverTimeout ? TIMEOUT_TEXT : '共有サーバーにつながっているか確かめてください。フォルダが移動したときは「データのフォルダを選ぶ」で選び直してください。');
+    }
   });
 }
 boot();
